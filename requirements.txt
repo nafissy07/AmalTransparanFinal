@@ -1,0 +1,6 @@
+# Dependency Python untuk aplikasi Streamlit AmalTransparan.
+# Versi dipilih mengikuti environment yang sudah diuji di proyek ini.
+streamlit==1.66.1
+pandas==3.1.0
+web3==7.16.0
+streamlit-js-eval==1.0.0

@@ -1,0 +1,30 @@
+.venv/
+.venv/**/
+venv/
+
+# Environment variables and secrets
+.env
+.streamlit/secrets.toml
+!.streamlit/secrets.toml.example
+
+# Node.js dependencies
+node_modules/
+
+# Hardhat files
+/cache/
+/artifacts/
+
+# TypeChain files
+/typechain/
+/typechain-types/
+
+# Solidity coverage files
+/coverage/
+/coverage.json
+
+# Hardhat Ignition deployments
+/ignition/deployments/chain-31337/
+
+# Python files
+__pycache__/
+*.pyc
