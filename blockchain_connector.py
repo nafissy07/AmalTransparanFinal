@@ -130,6 +130,28 @@ def _pilih_abi_path():
     )
 
 
+def _nama_rpc(url):
+    """Nama RPC untuk pesan error, tanpa menampilkan API key."""
+
+    if "/v2/" in url:
+        host, _, key = url.partition("/v2/")
+        return f"{host}/v2/{key[:4]}***"
+
+    return url
+
+
+def _kandidat_rpc():
+    """Daftar RPC yang dicoba berurutan sampai ada yang berhasil."""
+
+    kandidat = []
+
+    for url in (RPC_URL, LOG_RPC_URL, _RPC_DEFAULT):
+        if url and url not in kandidat:
+            kandidat.append(url)
+
+    return kandidat
+
+
 def hubungkan_blockchain():
     """Menghubungkan Python ke blockchain (Sepolia atau Hardhat Local)."""
 
@@ -145,29 +167,47 @@ def hubungkan_blockchain():
     with open(abi_path, "r", encoding="utf-8") as file:
         data_artifact = json.load(file)
 
-    w3 = Web3(
-        Web3.HTTPProvider(
-            RPC_URL,
-            request_kwargs={"timeout": 30}
-        )
-    )
+    w3 = None
+    error_terakhir = None
 
-    if not w3.is_connected():
+    for url in _kandidat_rpc():
+        calon = Web3(
+            Web3.HTTPProvider(
+                url,
+                request_kwargs={"timeout": 15}
+            )
+        )
+
+        try:
+            if not calon.is_connected():
+                raise ConnectionError("tidak terhubung")
+
+            if calon.eth.chain_id != CHAIN_ID:
+                raise ValueError(
+                    f"Chain ID tidak sesuai. Seharusnya {CHAIN_ID} "
+                    f"({NAMA_JARINGAN}), tetapi terhubung ke "
+                    f"{calon.eth.chain_id}."
+                )
+
+            if len(calon.eth.get_code(contract_address)) == 0:
+                raise ValueError(
+                    "Smart contract tidak ditemukan pada alamat "
+                    "deployment. Pastikan CONTRACT_ADDRESS sesuai "
+                    "dengan jaringan yang aktif."
+                )
+
+        except Exception as error:
+            error_terakhir = f"{_nama_rpc(url)} -> {error}"
+            continue
+
+        w3 = calon
+        break
+
+    if w3 is None:
         raise ConnectionError(
-            "Blockchain tidak terhubung. Periksa SEPOLIA_RPC_URL "
-            "(atau jalankan Hardhat Node untuk mode lokal)."
-        )
-
-    if w3.eth.chain_id != CHAIN_ID:
-        raise ValueError(
-            f"Chain ID tidak sesuai. Seharusnya {CHAIN_ID} "
-            f"({NAMA_JARINGAN}), tetapi terhubung ke {w3.eth.chain_id}."
-        )
-
-    if len(w3.eth.get_code(contract_address)) == 0:
-        raise ValueError(
-            "Smart contract tidak ditemukan pada alamat deployment. "
-            "Pastikan CONTRACT_ADDRESS sesuai dengan jaringan yang aktif."
+            "Blockchain tidak terhubung. Semua RPC gagal dicoba: "
+            f"{error_terakhir}. Periksa SEPOLIA_RPC_URL pada "
+            "secrets/env (atau jalankan Hardhat Node untuk mode lokal)."
         )
 
     # artifacts Hardhat berbentuk objek {"abi": [...]}, sedangkan
