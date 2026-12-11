@@ -119,7 +119,7 @@ Aplikasi tidak pernah menyimpan atau meminta private key. Penandatanganan seluru
 
 Daftar donasi dibangun dari event `DonationCreated` milik kontrak:
 
-1. `ambil_log_donasi(w3, kontrak)` membaca event mulai dari `DEPLOY_BLOCK` (blok saat kontrak di-deploy) secara bertahap per chunk. Ini penting di Sepolia karena RPC publik membatasi jumlah blok per `eth_getLogs`.
+1. `ambil_log_donasi(w3, kontrak)` membaca event mulai dari `DEPLOY_BLOCK` (blok saat kontrak di-deploy) secara bertahap per chunk. Ini penting di Sepolia karena provider RPC membatasi jumlah blok per `eth_getLogs`. Bila RPC utama menolak rentang blok, pembacaan dialihkan ke `LOG_RPC_URL` (default PublicNode).
 2. ID donasi dikumpulkan dari `log["args"]["donationId"]`.
 3. Untuk setiap ID, `kontrak.functions.getDonation(id).call()` membaca data lengkapnya.
 4. Hasilnya dikumpulkan menjadi `pandas.DataFrame` bernama `data_donasi`, dengan kolom `ID`, `Kampanye`, `Donatur`, `Alamat Donatur`, `Jumlah`, `Tujuan`, `Status`, `Timestamp`, `Block`, dan `Tx Hash`.
@@ -172,7 +172,7 @@ Untuk fitur yang butuh data baru dari kontrak, tambahkan fungsi di smart contrac
 
 ## Cara menjalankan
 
-Prasyarat: Python 3.10+, Node.js 20+, Git, browser Chrome dengan ekstensi MetaMask, serta akun GitHub. Untuk mode Sepolia, siapkan RPC URL dengan riwayat penuh (disarankan Alchemy), akun MetaMask dengan Sepolia ETH, dan API key Etherscan untuk verifikasi.
+Prasyarat: Python 3.10+, Node.js 20+, Git, browser Chrome dengan ekstensi MetaMask, serta akun GitHub. Untuk mode Sepolia, siapkan RPC URL (Alchemy atau provider lain), akun MetaMask dengan Sepolia ETH, dan API key Etherscan untuk verifikasi.
 
 ### 1. Pasang dependensi
 
@@ -216,11 +216,18 @@ SEPOLIA_RPC_URL = "https://eth-sepolia.g.alchemy.com/v2/API_KEY_ANDA"
 CONTRACT_ADDRESS = "0x9740Eef1148078D1839a08673661317882bB0b4f"
 CHAIN_ID = 11155111
 DEPLOY_BLOCK = 12315774
+
+# Opsional: RPC khusus pembacaan event (eth_getLogs).
+# LOG_RPC_URL = "https://ethereum-sepolia-rpc.publicnode.com"
 ```
 
-`DEPLOY_BLOCK` boleh disalin dari `deployment.json`. Jika diisi `0`, nilai dari `deployment.json` yang dipakai. Pembacaan event membutuhkan RPC dengan riwayat penuh; RPC publik seperti PublicNode menolak `eth_getLogs` untuk blok lama (error `pruned history unavailable`). Gunakan Alchemy atau provider serupa. Bila riwayat tetap tidak tersedia, aplikasi memuat daftar donasi tanpa nomor blok/hash transaksi.
+`DEPLOY_BLOCK` boleh disalin dari `deployment.json`. Jika diisi `0`, nilai dari `deployment.json` yang dipakai.
 
-`deployment.json` sudah berisi alamat kontrak Sepolia hasil deploy terakhir. Tanpa secrets, aplikasi tetap dapat membaca kontrak lewat RPC publik cadangan, tetapi riwayat event lengkap sebaiknya memakai Alchemy.
+Jika koneksi RPC utama gagal (key salah atau URL keliru), aplikasi otomatis mencoba `LOG_RPC_URL` lalu RPC publik cadangan, sehingga tetap bisa dibuka.
+
+Pembacaan event memakai RPC terpisah karena paket gratis Alchemy membatasi `eth_getLogs` hanya 10 blok per permintaan (error `block range ... up to a 10 block range`). Bila RPC utama menolak rentang blok, `ambil_log_donasi` membaca riwayat lewat `LOG_RPC_URL`, yang default-nya `https://ethereum-sepolia-rpc.publicnode.com` untuk Sepolia. Bila keduanya tetap gagal, aplikasi memuat daftar donasi tanpa nomor blok/hash transaksi.
+
+`deployment.json` sudah berisi alamat kontrak Sepolia hasil deploy terakhir. Tanpa secrets, aplikasi tetap dapat membaca kontrak lewat RPC publik cadangan, dan riwayat event dibaca lewat RPC publik yang sama.
 
 Jalankan aplikasi secara lokal:
 
@@ -271,7 +278,7 @@ Aplikasi diuji pada testnet Sepolia dan Streamlit Community Cloud. Karena memaka
 
 ## Jika ada masalah
 
-Bila aplikasi tidak dapat terhubung ke smart contract, periksa `SEPOLIA_RPC_URL`, `CONTRACT_ADDRESS`, dan `CHAIN_ID` di Secrets. Pastikan kontrak ada di jaringan tersebut dan `DEPLOY_BLOCK` sesuai hasil deploy. Bila MetaMask tidak terdeteksi, buka aplikasi lewat browser dengan ekstensi MetaMask aktif. Bila transaksi gagal karena nonce, buka pengaturan lanjutan MetaMask dan hapus data aktivitas tab. Bila verifikasi Etherscan gagal karena bytecode tidak cocok, deploy ulang kontrak dengan source saat ini lalu jalankan verifikasi lagi.
+Bila aplikasi tidak dapat terhubung ke smart contract, periksa `SEPOLIA_RPC_URL`, `CONTRACT_ADDRESS`, dan `CHAIN_ID` di Secrets. Pesan error menyebutkan RPC mana yang gagal (API key disamarkan). Pastikan kontrak ada di jaringan tersebut dan `DEPLOY_BLOCK` sesuai hasil deploy. Bila riwayat event tidak terbaca karena provider membatasi `eth_getLogs`, isi `LOG_RPC_URL` dengan RPC yang mendukungnya. Bila MetaMask tidak terdeteksi, buka aplikasi lewat browser dengan ekstensi MetaMask aktif. Bila transaksi gagal karena nonce, buka pengaturan lanjutan MetaMask dan hapus data aktivitas tab. Bila verifikasi Etherscan gagal karena bytecode tidak cocok, deploy ulang kontrak dengan source saat ini lalu jalankan verifikasi lagi.
 
 ## Lisensi
 
