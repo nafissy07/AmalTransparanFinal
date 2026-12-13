@@ -2,6 +2,8 @@ import json
 import os
 from pathlib import Path
 
+import requests
+from hexbytes import HexBytes
 from web3 import Web3
 
 # Folder utama proyek
@@ -96,15 +98,34 @@ DEPLOY_BLOCK = int(
 LOG_CHUNK_SIZE = int(_secret("LOG_CHUNK_SIZE", 2000))
 
 # RPC khusus pembacaan event (eth_getLogs). Alchemy free tier membatasi
-# eth_getLogs hanya 10 blok per permintaan, sehingga riwayat event tidak
-# bisa dibaca dengan RPC tersebut. Bila RPC utama gagal, pembacaan event
-# diulang memakai RPC publik yang masih menyimpan riwayat blok terbaru.
-_LOG_RPC_DEFAULT = (
-    "https://ethereum-sepolia-rpc.publicnode.com"
-    if CHAIN_ID == 11155111
-    else None
+# eth_getLogs hanya 10 blok per permintaan, sehingga riwayat event dibaca
+# lewat RPC lain. Provider publik bisa berupa node "pruned" di region
+# tertentu (PublicNode membalas error 4444 "pruned history unavailable"),
+# jadi beberapa RPC dicoba berurutan sebelum menyerah.
+_LOG_RPC_PUBLIK = {
+    11155111: (
+        "https://sepolia.gateway.tenderly.co",
+        "https://ethereum-sepolia-rpc.publicnode.com",
+    ),
+}
+
+LOG_RPC_URL = _secret("LOG_RPC_URL", None)
+
+# API Blockscout dipakai sebagai sumber terakhir nomor blok dan hash
+# transaksi bila semua RPC menolak eth_getLogs. Tidak butuh API key.
+BLOCKSCOUT_API = _secret(
+    "BLOCKSCOUT_API",
+    "https://eth-sepolia.blockscout.com/api" if CHAIN_ID == 11155111 else None
 )
-LOG_RPC_URL = _secret("LOG_RPC_URL", None) or _LOG_RPC_DEFAULT
+
+# Batas rentang blok per eth_getLogs.
+_CHUNK_MIN = 10
+
+# Provider yang hanya sanggup rentang pendek (mis. Alchemy free tier: 10
+# blok) tidak dipakai untuk riwayat panjang karena jumlah permintaannya
+# terlalu banyak.
+_CHUNK_MIN_SEJARAH = 500
+_SEJARAH_PANJANG = 5000
 
 
 def nama_jaringan(chain_id):
@@ -226,128 +247,241 @@ def hubungkan_blockchain():
     return w3, kontrak
 
 
-def _kumpulkan_log(
-    event_donasi,
-    blok_akhir,
-    ukuran_chunk,
-    mulai=None,
-    hasil=None
-):
-    """Baca event per rentang blok, perkecil rentang bila ditolak RPC."""
+class _RiwayatDipangkas(Exception):
+    """Node tidak menyimpan blok lama (pruned history)."""
 
-    if mulai is None:
-        mulai = DEPLOY_BLOCK
 
-    hasil = list(hasil) if hasil else []
+class _ProviderSempit(Exception):
+    """Batas rentang provider terlalu kecil untuk riwayat panjang."""
 
-    while mulai <= blok_akhir:
+
+def _riwayat_dipangkas(error):
+    pesan = str(error).lower()
+
+    return "pruned" in pesan or "4444" in pesan
+
+
+def _kumpulkan_log(event_donasi, blok_akhir, ukuran_chunk):
+    """Baca event per rentang blok, sesuai batas yang diterima provider."""
+
+    mulai = DEPLOY_BLOCK
+
+    if mulai > blok_akhir:
+        return []
+
+    # Permintaan pertama sekaligus mencari rentang terbesar yang diterima
+    # provider. Bila ditolak, rentang diperkecil sampai berhasil.
+    while True:
         selesai = min(mulai + ukuran_chunk - 1, blok_akhir)
 
         try:
-            hasil.extend(
+            hasil = list(
                 event_donasi.get_logs(
                     from_block=mulai,
                     to_block=selesai
                 )
             )
-        except Exception:
-            if ukuran_chunk <= 100:
+            break
+        except Exception as error:
+            if _riwayat_dipangkas(error) or ukuran_chunk <= _CHUNK_MIN:
                 raise
-            ukuran_chunk = max(100, ukuran_chunk // 2)
-            continue
+            ukuran_chunk = max(_CHUNK_MIN, ukuran_chunk // 2)
+
+    sisa_blok = blok_akhir - selesai
+
+    # Provider dengan batas rentang sangat kecil (mis. Alchemy free tier:
+    # 10 blok) akan butuh ribuan permintaan untuk riwayat panjang, jadi
+    # lebih baik pindah ke provider lain.
+    if ukuran_chunk < _CHUNK_MIN_SEJARAH and sisa_blok > _SEJARAH_PANJANG:
+        raise _ProviderSempit(
+            f"rentang maksimal {ukuran_chunk} blok"
+        )
+
+    mulai = selesai + 1
+
+    while mulai <= blok_akhir:
+        selesai = min(mulai + ukuran_chunk - 1, blok_akhir)
+
+        hasil.extend(
+            event_donasi.get_logs(
+                from_block=mulai,
+                to_block=selesai
+            )
+        )
 
         mulai = selesai + 1
 
     return hasil
 
 
-# Ditandai True bila RPC utama terbukti tidak mendukung eth_getLogs
-# (mis. Alchemy free tier: maksimal 10 blok per permintaan), agar
-# percobaan berikutnya langsung memakai LOG_RPC_URL.
-_log_rpc_utama_gagal = False
-_w3_log_cache = None
+# RPC yang sudah terbukti gagal dan RPC yang terakhir berhasil. Disimpan
+# selama proses berjalan agar percobaan berikutnya tidak mengulang
+# provider yang sama.
+_provider_log_gagal = set()
+_provider_log_aktif = None
+_w3_log_cache = {}
 
 
-def _provider_log():
-    """Web3 untuk pembacaan event (LOG_RPC_URL)."""
-
-    global _w3_log_cache
-
-    if _w3_log_cache is None:
-        _w3_log_cache = Web3(
-            Web3.HTTPProvider(LOG_RPC_URL, request_kwargs={"timeout": 30})
+def _web3_log(url):
+    if url not in _w3_log_cache:
+        _w3_log_cache[url] = Web3(
+            Web3.HTTPProvider(url, request_kwargs={"timeout": 30})
         )
 
-    return _w3_log_cache
+    return _w3_log_cache[url]
+
+
+def _kandidat_log_rpc():
+    kandidat = []
+
+    for url in (LOG_RPC_URL, RPC_URL, *_LOG_RPC_PUBLIK.get(CHAIN_ID, ())):
+        if not url or url in kandidat:
+            continue
+
+        # Alchemy free tier membatasi eth_getLogs ke 10 blok, sehingga
+        # tidak dipakai sebagai sumber riwayat kecuali memang diisi
+        # sendiri lewat LOG_RPC_URL (mis. paket berbayar).
+        if url == RPC_URL and "alchemy.com" in url.lower():
+            continue
+
+        kandidat.append(url)
+
+    return kandidat
+
+
+def _sensor_pesan(pesan):
+    """Sembunyikan API key pada pesan error."""
+
+    pesan = str(pesan)
+
+    for url in _kandidat_log_rpc():
+        if url and "/v2/" in url:
+            pesan = pesan.replace(url, _nama_rpc(url))
+
+    return pesan
+
+
+def _ambil_log_blockscout(kontrak):
+    """Riwayat DonationCreated lewat API Blockscout (tanpa API key)."""
+
+    if not BLOCKSCOUT_API:
+        raise RuntimeError("Blockscout tidak dikonfigurasi.")
+
+    event_donasi = kontrak.events.DonationCreated()
+    topik = (
+        event_donasi.topic
+        if isinstance(event_donasi.topic, str)
+        else event_donasi.topic.hex()
+    )
+
+    respons = requests.get(
+        BLOCKSCOUT_API,
+        params={
+            "module": "logs",
+            "action": "getLogs",
+            "fromBlock": DEPLOY_BLOCK,
+            "toBlock": "latest",
+            "address": kontrak.address,
+            "topic0": topik,
+        },
+        timeout=30,
+    )
+    data = respons.json()
+
+    if data.get("status") not in (1, "1") or not isinstance(
+        data.get("result"), list
+    ):
+        raise RuntimeError(
+            "Blockscout menolak permintaan riwayat event: "
+            + str(data.get("message") or data)[:200]
+        )
+
+    hasil = []
+
+    for item in data["result"]:
+        log_mentah = {
+            "address": Web3.to_checksum_address(item["address"]),
+            "topics": [
+                HexBytes(topik_log)
+                for topik_log in item.get("topics", [])
+                if topik_log
+            ],
+            "data": HexBytes(item.get("data", "0x")),
+            "blockNumber": int(item["blockNumber"], 16),
+            "transactionHash": HexBytes(item["transactionHash"]),
+            "transactionIndex": int(item.get("transactionIndex", "0x0"), 16),
+            "blockHash": HexBytes(item.get("blockHash") or ("0x" + "00" * 32)),
+            "logIndex": int(item.get("logIndex", "0x0"), 16),
+            "removed": False,
+        }
+
+        hasil.append(event_donasi.process_log(log_mentah))
+
+    hasil.sort(key=lambda log: int(log["blockNumber"]))
+
+    return hasil
 
 
 def ambil_log_donasi(w3, kontrak, ukuran_chunk=None):
-    """Membaca event DonationCreated secara bertahap per rentang blok.
+    """Membaca event DonationCreated dari sumber riwayat yang tersedia.
 
-    RPC publik seperti Alchemy/PublicNode membatasi jumlah blok per
-    eth_getLogs. Pembacaan dari blok 0 sampai latest bisa ditolak, jadi
-    event dibaca per chunk mulai dari DEPLOY_BLOCK. Jika provider menolak
-    rentang tertentu, ukuran chunk diperkecil otomatis. Bila RPC utama
-    tetap menolak (mis. Alchemy free tier hanya 10 blok), pembacaan
-    dilanjutkan memakai LOG_RPC_URL dan percobaan berikutnya langsung
-    memakai RPC tersebut.
+    Pembacaan dicoba berurutan lewat RPC utama, LOG_RPC_URL, dan RPC
+    publik lain. Bila semuanya menolak eth_getLogs (mis. node pruned),
+    riwayat dibaca lewat API Blockscout agar nomor blok dan hash
+    transaksi tetap tampil.
     """
 
-    global _log_rpc_utama_gagal
+    global _provider_log_aktif
 
     if ukuran_chunk is None:
         ukuran_chunk = LOG_CHUNK_SIZE
 
-    event_donasi = kontrak.events.DonationCreated()
+    kepala = w3.eth.block_number
 
-    if not _log_rpc_utama_gagal:
+    urutan = []
+
+    if _provider_log_aktif:
+        urutan.append(_provider_log_aktif)
+
+    for url in _kandidat_log_rpc():
+        if url not in urutan:
+            urutan.append(url)
+
+    masalah = []
+
+    for url in urutan:
+        if url in _provider_log_gagal:
+            continue
 
         try:
-            kepala = w3.eth.block_number
-            mulai = DEPLOY_BLOCK
-            hasil = []
-
-            # Satu permintaan pertama sekaligus menjadi uji batas
-            # provider, sehingga tidak ada rentang yang dibaca dua kali.
-            if mulai <= kepala:
-                selesai = min(mulai + ukuran_chunk - 1, kepala)
-                hasil = list(
-                    event_donasi.get_logs(
-                        from_block=mulai,
-                        to_block=selesai
-                    )
-                )
-                mulai = selesai + 1
-
-            return _kumpulkan_log(
-                event_donasi,
-                kepala,
-                ukuran_chunk,
-                mulai=mulai,
-                hasil=hasil
+            w3_log = _web3_log(url)
+            kontrak_log = w3_log.eth.contract(
+                address=kontrak.address,
+                abi=kontrak.abi
             )
+            hasil = _kumpulkan_log(
+                kontrak_log.events.DonationCreated(),
+                kepala,
+                ukuran_chunk
+            )
+        except Exception as error:
+            _provider_log_gagal.add(url)
+            masalah.append(
+                f"{_nama_rpc(url)}: {_sensor_pesan(error)}"
+            )
+            continue
 
-        except Exception:
-            if not LOG_RPC_URL or LOG_RPC_URL == RPC_URL:
-                # Tanpa RPC cadangan: ulangi dengan penyusutan otomatis.
-                return _kumpulkan_log(
-                    event_donasi,
-                    w3.eth.block_number,
-                    LOG_CHUNK_SIZE
-                )
+        _provider_log_aktif = url
 
-            _log_rpc_utama_gagal = True
+        return hasil
 
-    w3_log = _provider_log()
-    kontrak_log = w3_log.eth.contract(
-        address=kontrak.address,
-        abi=kontrak.abi
-    )
+    try:
+        return _ambil_log_blockscout(kontrak)
+    except Exception as error:
+        masalah.append(f"Blockscout: {error}")
 
-    return _kumpulkan_log(
-        kontrak_log.events.DonationCreated(),
-        w3_log.eth.block_number,
-        ukuran_chunk
+    raise ConnectionError(
+        "Riwayat event tidak dapat dibaca. " + " | ".join(masalah)
     )
 
 

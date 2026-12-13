@@ -1192,9 +1192,9 @@ try:
     except Exception as error:
         st.warning(
             "Riwayat event belum dapat dibaca: " + str(error)
-            + " Daftar donasi dimuat tanpa nomor blok/hash. Jika provider "
-            "membatasi eth_getLogs, isi LOG_RPC_URL dengan RPC yang "
-            "mendukung pembacaan riwayat blok."
+            + " Daftar donasi dimuat tanpa nomor blok/hash. Aplikasi "
+            "sudah mencoba beberapa RPC dan Blockscout; periksa koneksi "
+            "atau isi LOG_RPC_URL dengan RPC yang mendukung riwayat blok."
         )
 
         # Fallback: baca ID donasi langsung dari kontrak (tanpa event).
